@@ -6,6 +6,10 @@ on:
   push:
   workflow_dispatch:
 
+# needed so the workflow can publish GitHub Releases
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,24 +24,40 @@ jobs:
           if [ -n "$ZIP" ]; then
             echo "Using $ZIP"
             mkdir -p /tmp/src
-            python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall('/tmp/src')" "$ZIP" \
-              || (apt-get update && apt-get install -y unzip && unzip -o "$ZIP" -d /tmp/src)
+            if ! command -v unzip >/dev/null; then
+              (apt-get update && apt-get install -y unzip) >/dev/null 2>&1 || true
+            fi
+            if command -v unzip >/dev/null; then unzip -q -o "$ZIP" -d /tmp/src
+            elif command -v python3 >/dev/null; then python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall('/tmp/src')" "$ZIP"
+            else bsdtar -xf "$ZIP" -C /tmp/src; fi
             SRC=$(dirname "$(find /tmp/src -name Makefile | head -n 1)")
           else
             SRC=$(dirname "$(find . -name Makefile -not -path './.git/*' | head -n 1)")
           fi
+          if [ ! -f "$SRC/Makefile" ]; then echo "::error::Could not find the 3DSTok Makefile (is 3DSTok.zip in the repo?)"; exit 1; fi
           echo "Building in $SRC"
           echo "SRC=$SRC" >> "$GITHUB_ENV"
 
       - name: Install libjpeg-turbo for 3DS
+        shell: bash
         run: |
-          dkp-pacman -Sy --noconfirm
-          dkp-pacman -S --noconfirm --needed 3ds-libjpeg-turbo
+          if [ -f /opt/devkitpro/portlibs/3ds/include/jpeglib.h ]; then echo "libjpeg-turbo already installed"; exit 0; fi
+          PM=$(command -v dkp-pacman || command -v pacman)
+          sudo_cmd=""; [ "$(id -u)" != "0" ] && sudo_cmd="sudo"
+          $sudo_cmd $PM -Sy --noconfirm
+          $sudo_cmd $PM -S --noconfirm --needed 3ds-libjpeg-turbo
+          ls /opt/devkitpro/portlibs/3ds/include/jpeglib.h
 
       - name: Build
         shell: bash
         run: |
-          make -C "$SRC"
+          make -C "$SRC" 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ $status -ne 0 ]; then
+            echo "::error::Build failed - the first errors are:"
+            grep -m 15 -E "error|Error" build.log || true
+            exit $status
+          fi
           mkdir -p out
           cp "$SRC"/3DSTok.3dsx out/
           cp -r "$SRC"/server out/server
@@ -47,3 +67,12 @@ jobs:
         with:
           name: 3DSTok
           path: out/
+
+      # Universal-Updater reads GitHub Releases. Pushing a tag like v1.0.0
+      # publishes 3DSTok.3dsx (not zipped) as a release download.
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/3DSTok.3dsx
+          generate_release_notes: true
