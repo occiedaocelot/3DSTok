@@ -1,0 +1,49 @@
+# Builds 3DSTok.3dsx on GitHub - no devkitPro needed on your PC.
+# The zip stays zipped in the repo; this unzips a temporary copy on GitHub's machine.
+name: Build 3DSTok
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the project (zip or plain folder)
+        shell: bash
+        run: |
+          ZIP=$(find . -maxdepth 3 -iname '3DSTok*.zip' -not -path './.git/*' | head -n 1)
+          if [ -n "$ZIP" ]; then
+            echo "Using $ZIP"
+            mkdir -p /tmp/src
+            python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall('/tmp/src')" "$ZIP" \
+              || (apt-get update && apt-get install -y unzip && unzip -o "$ZIP" -d /tmp/src)
+            SRC=$(dirname "$(find /tmp/src -name Makefile | head -n 1)")
+          else
+            SRC=$(dirname "$(find . -name Makefile -not -path './.git/*' | head -n 1)")
+          fi
+          echo "Building in $SRC"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+
+      - name: Install libjpeg-turbo for 3DS
+        run: |
+          dkp-pacman -Sy --noconfirm
+          dkp-pacman -S --noconfirm --needed 3ds-libjpeg-turbo
+
+      - name: Build
+        shell: bash
+        run: |
+          make -C "$SRC"
+          mkdir -p out
+          cp "$SRC"/3DSTok.3dsx out/
+          cp -r "$SRC"/server out/server
+
+      - name: Upload 3DSTok.3dsx
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3DSTok
+          path: out/
