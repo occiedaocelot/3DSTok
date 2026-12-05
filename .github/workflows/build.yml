@@ -41,6 +41,11 @@ jobs:
             SRC=$(dirname "$(find . -name Makefile -not -path './.git/*' | head -n 1)")
           fi
           if [ ! -f "$SRC/Makefile" ]; then echo "::error::Could not find the 3DSTok Makefile (is 3DSTok.zip in the repo?)"; exit 1; fi
+          # apply update patches committed next to the zip (update-*.patch), oldest name first
+          for P in $(ls ./*.patch 2>/dev/null | sort); do
+            command -v patch >/dev/null || (apt-get update && apt-get install -y patch) >/dev/null 2>&1
+            echo "Applying $P"; patch -p2 -d "$SRC" < "$P"
+          done
           echo "Building in $SRC"
           echo "SRC=$SRC" >> "$GITHUB_ENV"
 
@@ -57,7 +62,8 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          make -C "$SRC" 2>&1 | tee build.log
+          # SERVER_URL = repo variable (Settings -> Secrets and variables -> Actions -> Variables)
+          make -C "$SRC" SERVER_URL="${{ vars.SERVER_URL }}" 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
           if [ $status -ne 0 ]; then
             echo "::error::Build failed - the first errors are:"
