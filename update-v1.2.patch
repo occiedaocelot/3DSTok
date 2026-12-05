@@ -1,0 +1,342 @@
+diff -ruN v11/3DSTok/Makefile cur/3DSTok/Makefile
+--- v11/3DSTok/Makefile	2026-12-04 00:14:58.000000000 -0600
++++ cur/3DSTok/Makefile	2026-12-04 18:35:25.945579805 -0600
+@@ -33,6 +33,12 @@
+ ASFLAGS := -g $(ARCH)
+ LDFLAGS  = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+ 
++# Online server baked into the app, e.g.  make SERVER_URL=http://203.0.113.5
++SERVER_URL ?=
++ifneq ($(strip $(SERVER_URL)),)
++CFLAGS  += -DDEFAULT_SERVER=\"$(SERVER_URL)\"
++endif
++
+ LIBS    := -lcitro2d -lcitro3d -ljpeg -lctru -lm
+ LIBDIRS := $(PORTLIBS) $(CTRULIB)
+ 
+diff -ruN v11/3DSTok/server/server.js cur/3DSTok/server/server.js
+--- v11/3DSTok/server/server.js	2026-12-04 17:34:51.000000000 -0600
++++ cur/3DSTok/server/server.js	2026-12-04 18:35:25.945486420 -0600
+@@ -27,13 +27,16 @@
+ const MAX_POST_SEC = 60;
+ const MAX_STORY_SEC = 15;
+ const STORY_LIFE_MS = 24 * 3600 * 1000;
++// Admins can remove videos and ban accounts from the web page. Set ADMINS=name1,name2
++const ADMINS = (process.env.ADMINS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
++const isAdmin = (u) => !!u && ADMINS.includes(u.name.toLowerCase());
+ const MAX_UPLOAD_BYTES = 300 * 1024 * 1024;
+ const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+ 
+ for (const d of [DATA, VID_DIR, UP_DIR, TMP_DIR, AV_DIR]) fs.mkdirSync(d, { recursive: true });
+ 
+ // ---------------------------------------------------------------- database
+-let db = { users: {}, sessions: {}, videos: {}, comments: {}, notifs: {} };
++let db = { users: {}, sessions: {}, videos: {}, comments: {}, notifs: {}, reports: [] };
+ try { db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); } catch (e) {}
+ // videos that were mid-conversion when the server stopped can't finish now
+ for (const v of Object.values(db.videos)) if (v.status === 'processing') { v.status = 'error'; v.error = 'server restarted'; }
+@@ -50,6 +53,17 @@
+ 
+ const uploads = {}; // in-progress chunked uploads (memory only)
+ 
++// Simple in-memory rate limits: key -> list of timestamps
++const hits = {};
++function limited(key, max, windowMs) {
++  const t = Date.now();
++  const list = (hits[key] = (hits[key] || []).filter((x) => t - x < windowMs));
++  if (list.length >= max) return true;
++  list.push(t);
++  return false;
++}
++const ipOf = (req) => (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
++
+ // ---------------------------------------------------------------- helpers
+ const clean = (s, max = 300) => String(s == null ? '' : s).replace(/[\t\r\n]+/g, ' ').trim().slice(0, max);
+ const rid = (n = 8) => crypto.randomBytes(n).toString('hex');
+@@ -86,7 +100,8 @@
+   const tok = req.headers['x-token'];
+   if (!tok) return null;
+   const s = db.sessions[tok];
+-  return s && db.users[s] ? db.users[s] : null;
++  const u = s && db.users[s];
++  return u && !u.banned ? u : null;
+ }
+ 
+ function notify(to, type, from, text) {
+@@ -109,7 +124,8 @@
+ }
+ const follows = (me, owner) => !!(me && db.users[owner] && db.users[owner].followers.includes(me.name));
+ function canView(v, me) {
+-  if (v.draft || v.status !== 'ready') return false;
++  if (v.draft || v.status !== 'ready' || v.removed) return false;
++  if (db.users[v.user] && db.users[v.user].banned) return false;
+   const vis = v.visibility || 'everyone';
+   if (me && me.name === v.user) return true;
+   if (vis === 'private') return false;
+@@ -286,6 +302,7 @@
+ const on = (method, p, fn) => (routes[method + ' ' + p] = fn);
+ 
+ on('POST', '/api/signup', async (req, res) => {
++  if (limited('signup:' + ipOf(req), 5, 3600e3)) return err(res, 429, 'Too many new accounts - try again later');
+   const [name = '', pw = ''] = (await readBody(req, 4096)).toString('utf8').split('\n');
+   const n = name.trim();
+   if (!/^[A-Za-z0-9_.]{3,20}$/.test(n)) return err(res, 400, 'Username: 3-20 letters, numbers, _ or .');
+@@ -300,15 +317,17 @@
+ on('POST', '/api/login', async (req, res) => {
+   const [name = '', pw = ''] = (await readBody(req, 4096)).toString('utf8').split('\n');
+   const key = Object.keys(db.users).find((k) => k.toLowerCase() === name.trim().toLowerCase());
++  if (limited('login:' + ipOf(req), 20, 600e3)) return err(res, 429, 'Too many tries - wait a few minutes');
+   const u = key && db.users[key];
+   if (!u || hashPw(pw, u.salt) !== u.hash) return err(res, 401, 'Wrong username or password');
++  if (u.banned) return err(res, 403, 'This account has been banned');
+   const tok = rid(16); db.sessions[tok] = u.name; save();
+   ok(res, tok, u.name);
+ });
+ 
+ on('POST', '/api/logout', async (req, res) => { delete db.sessions[req.headers['x-token']]; save(); ok(res); });
+ 
+-on('GET', '/api/me', (req, res, q, me) => send(res, 200, userLine(me, me) + '\n'));
++on('GET', '/api/me', (req, res, q, me) => send(res, 200, userLine(me, me) + '\t' + (isAdmin(me) ? 1 : 0) + '\n'));
+ 
+ on('GET', '/api/feed', (req, res, q, me) => {
+   let list = readyPosts(me);
+@@ -361,6 +380,63 @@
+   me.avatar = 0; save(); ok(res);
+ });
+ 
++// Anyone can report a video; admins see reports on the web page
++on('POST', '/api/report', async (req, res, q, me) => {
++  const v = db.videos[q.get('id') || ''];
++  if (!v) return err(res, 404, 'Video not found');
++  if (limited('report:' + me.name, 30, 86400e3)) return err(res, 429, 'Too many reports today');
++  const reason = clean((await readBody(req, 2048)).toString('utf8'), 120) || 'No reason given';
++  db.reports = db.reports || [];
++  if (!db.reports.some((r) => r.id === v.id && r.by === me.name && !r.done))
++    db.reports.unshift({ id: v.id, by: me.name, reason, created: now(), done: false });
++  if (db.reports.length > 500) db.reports.length = 500;
++  save(); ok(res);
++});
++
++function requireAdmin(res, me) { if (!isAdmin(me)) { err(res, 403, 'Admins only'); return false; } return true; }
++
++// R videoId owner reportedBy reason ago caption removed
++on('GET', '/api/admin/reports', (req, res, q, me) => {
++  if (!requireAdmin(res, me)) return;
++  const rows = (db.reports || []).filter((r) => !r.done).map((r) => {
++    const v = db.videos[r.id] || {};
++    return line('R', r.id, v.user || '?', r.by, r.reason, ago(r.created), v.caption || '', v.removed ? 1 : 0);
++  });
++  send(res, 200, rows.join('\n') + '\n');
++});
++
++on('POST', '/api/admin/remove', (req, res, q, me) => {
++  if (!requireAdmin(res, me)) return;
++  const v = db.videos[q.get('id') || ''];
++  if (!v) return err(res, 404, 'Video not found');
++  v.removed = true;
++  for (const r of db.reports || []) if (r.id === v.id) r.done = true;
++  for (const ext of ['.3tk', '.jpg']) fs.rm(path.join(VID_DIR, v.id + ext), () => {});
++  notify(v.user, 'removed', me.name, 'A video of yours was removed for breaking the rules');
++  save(); ok(res);
++});
++
++on('POST', '/api/admin/dismiss', (req, res, q, me) => {
++  if (!requireAdmin(res, me)) return;
++  for (const r of db.reports || []) if (r.id === q.get('id')) r.done = true;
++  save(); ok(res);
++});
++
++on('POST', '/api/admin/ban', (req, res, q, me) => {
++  if (!requireAdmin(res, me)) return;
++  const u = db.users[q.get('user') || ''];
++  if (!u || isAdmin(u)) return err(res, 400, 'Cannot ban that user');
++  u.banned = q.get('undo') !== '1';
++  if (u.banned) for (const [tok, name] of Object.entries(db.sessions)) if (name === u.name) delete db.sessions[tok];
++  save(); ok(res, u.banned ? 'banned' : 'unbanned');
++});
++
++on('GET', '/api/admin/stats', (req, res, q, me) => {
++  if (!requireAdmin(res, me)) return;
++  const vids = Object.values(db.videos);
++  ok(res, Object.keys(db.users).length, vids.filter((v) => v.status === 'ready' && !v.removed && !v.draft).length, (db.reports || []).filter((r) => !r.done).length);
++});
++
+ on('GET', '/api/comments', (req, res, q) => {
+   const list = db.comments[q.get('id') || ''] || [];
+   send(res, 200, list.map((c) => line('C', c.user, c.text, ago(c.created))).join('\n') + '\n');
+@@ -370,6 +446,7 @@
+   const v = db.videos[q.get('id') || ''];
+   if (!v || !canView(v, me)) return err(res, 404, 'Video not found');
+   if (!canComment(v, me)) return err(res, 403, v.commentMode === 'off' ? 'Comments are turned off' : 'Only followers can comment');
++  if (limited('comment:' + me.name, 20, 600e3)) return err(res, 429, 'Slow down - too many comments');
+   const text = clean((await readBody(req, 4096)).toString('utf8'), 150);
+   if (!text) return err(res, 400, 'Empty comment');
+   (db.comments[v.id] = db.comments[v.id] || []).unshift({ user: me.name, text, created: now() });
+@@ -424,6 +501,7 @@
+ 
+ // chunked upload: begin -> chunk(s) -> finish -> poll status
+ on('POST', '/api/upload/begin', (req, res, q, me) => {
++  if (limited('upload:' + me.name, 25, 86400e3)) return err(res, 429, 'Upload limit reached for today');
+   const size = parseInt(q.get('size') || '0', 10);
+   if (!(size > 0) || size > MAX_UPLOAD_BYTES) return err(res, 400, 'File too big (max 300 MB)');
+   const id = rid(8);
+@@ -525,6 +603,7 @@
+     }
+     if (req.method === 'GET' && (p === '/' || p === '/index.html')) return serveFile(res, path.join(__dirname, 'public', 'index.html'), 'text/html; charset=utf-8');
+     let m;
++    if (req.method === 'GET' && (m = p.match(/^\/v\/([0-9a-f]{16})\.3tk$/)) && db.videos[m[1]] && db.videos[m[1]].removed) return err(res, 404, 'Removed');
+     if (req.method === 'GET' && (m = p.match(/^\/v\/([0-9a-f]{16})\.3tk$/))) return serveFile(res, path.join(VID_DIR, m[1] + '.3tk'), 'application/octet-stream');
+     if (req.method === 'GET' && (m = p.match(/^\/a\/([A-Za-z0-9_.]{3,20})\.jpg$/)) && db.users[m[1]] && db.users[m[1]].avatar)
+       return serveFile(res, path.join(AV_DIR, m[1] + '.jpg'), 'image/jpeg');
+@@ -553,7 +632,7 @@
+ 
+ server.listen(PORT, '0.0.0.0', () => {
+   const ips = Object.values(require('os').networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => i.address);
+-  console.log('3DSTok server running!');
++  console.log('3DSTok server running!' + (ADMINS.length ? '  Admins: ' + ADMINS.join(', ') : '  (no ADMINS set - moderation page disabled)'));
+   console.log('On your 3DS, enter the server address:  ' + (ips.length ? ips.map((ip) => ip + ':' + PORT).join('  or  ') : 'YOUR-PC-IP:' + PORT));
+   console.log('Upload from your phone/PC in a browser:  http://' + (ips[0] || 'localhost') + ':' + PORT);
+ });
+diff -ruN v11/3DSTok/server/setup.sh cur/3DSTok/server/setup.sh
+--- v11/3DSTok/server/setup.sh	1969-12-31 18:00:00.000000000 -0600
++++ cur/3DSTok/server/setup.sh	2026-12-04 18:35:25.945568956 -0600
+@@ -0,0 +1,77 @@
++#!/usr/bin/env bash
++# One-command 3DSTok server setup for a fresh Ubuntu 24.04 cloud computer
++# (e.g. Oracle Cloud "Always Free"). Run it again any time to update - accounts
++# and videos are kept.
++#
++#   curl -fsSL https://raw.githubusercontent.com/occiedaocelot/3DSTok/main/setup.sh | sudo bash -s -- YOUR_USERNAME
++#
++# YOUR_USERNAME = your 3DSTok account name; it becomes the admin who can remove videos.
++set -euo pipefail
++
++REPO="${REPO:-https://github.com/occiedaocelot/3DSTok}"
++ADMIN="${1:-}"
++APP=/opt/3dstok
++DATA=/var/lib/3dstok
++
++if [ "$(id -u)" != "0" ]; then echo "Run with sudo"; exit 1; fi
++
++echo "==> Installing Node.js, ffmpeg, unzip, git"
++apt-get update -y
++DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs ffmpeg unzip git patch iptables-persistent >/dev/null
++
++echo "==> Downloading 3DSTok from $REPO"
++rm -rf /tmp/3dstok-src && git clone --depth 1 "$REPO" /tmp/3dstok-src
++ZIP=$(find /tmp/3dstok-src -maxdepth 2 -iname '3DSTok*.zip' | head -n 1)
++if [ -n "$ZIP" ]; then
++  rm -rf /tmp/3dstok-unz && mkdir -p /tmp/3dstok-unz && unzip -q "$ZIP" -d /tmp/3dstok-unz
++  ROOT=$(dirname "$(find /tmp/3dstok-unz -name Makefile | head -n 1)")
++  for P in $(ls /tmp/3dstok-src/*.patch 2>/dev/null | sort); do echo "Applying $P"; patch -p2 -d "$ROOT" < "$P"; done
++  SRV="$ROOT/server"
++else
++  SRV=$(dirname "$(find /tmp/3dstok-src -name server.js | head -n 1)")
++fi
++mkdir -p "$APP" "$DATA"
++cp -r "$SRV"/. "$APP"/
++id 3dstok >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin 3dstok
++chown -R 3dstok:3dstok "$DATA"
++
++echo "==> Creating the always-on service (port 80)"
++cat > /etc/systemd/system/3dstok.service <<EOF
++[Unit]
++Description=3DSTok server
++After=network-online.target
++
++[Service]
++User=3dstok
++Environment=PORT=80
++Environment=DATA_DIR=$DATA
++Environment=ADMINS=$ADMIN
++WorkingDirectory=$APP
++ExecStart=/usr/bin/node $APP/server.js
++Restart=always
++RestartSec=3
++AmbientCapabilities=CAP_NET_BIND_SERVICE
++
++[Install]
++WantedBy=multi-user.target
++EOF
++systemctl daemon-reload
++systemctl enable --now 3dstok
++systemctl restart 3dstok
++
++echo "==> Opening port 80 in the firewall"
++if ! iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null; then
++  iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT
++  netfilter-persistent save >/dev/null 2>&1 || true
++fi
++
++IP=$(curl -fsS -4 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
++sleep 2
++if systemctl is-active --quiet 3dstok; then
++  echo
++  echo "3DSTok is online!"
++  echo "  Server address:  http://$IP"
++  echo "  Put that in GitHub -> Settings -> Secrets and variables -> Actions -> Variables -> SERVER_URL"
++else
++  echo "Something went wrong - see: journalctl -u 3dstok -n 50"
++fi
+diff -ruN v11/3DSTok/source/main.c cur/3DSTok/source/main.c
+--- v11/3DSTok/source/main.c	2026-12-04 17:53:59.000000000 -0600
++++ cur/3DSTok/source/main.c	2026-12-04 18:35:25.945667259 -0600
+@@ -14,6 +14,12 @@
+ #include "player.h"
+ #include "camera.h"
+ 
++// The online 3DSTok server, baked in at build time (GitHub: repo variable SERVER_URL).
++// When set, players never see a server screen - they just sign up.
++#ifndef DEFAULT_SERVER
++#define DEFAULT_SERVER ""
++#endif
++
+ #define CFG_DIR  "sdmc:/3ds/3DSTok"
+ #define CFG_FILE CFG_DIR "/config.txt"
+ 
+@@ -1326,7 +1332,7 @@
+     if (hit(20, 86, 280, 34) || (kDown & KEY_Y)) kb("Password", NULL, lPass, 60, true);
+     if (hit(20, 144, 280, 38) || (kDown & KEY_A)) { do_auth(); return; }
+     if (hit(20, 186, 280, 22) || (kDown & (KEY_L | KEY_R))) { signup = !signup; lErr[0] = 0; }
+-    if (hit(0, 214, 320, 26) || (kDown & KEY_SELECT)) scr = SCR_SERVER;
++    if (!DEFAULT_SERVER[0] && (hit(0, 214, 320, 26) || (kDown & KEY_SELECT))) scr = SCR_SERVER;
+ }
+ 
+ // ===================================================================== camera / editor / post state
+@@ -2319,10 +2325,12 @@
+     if (lErr[0]) txtw(160, 124, 0.4f, COL_PINK, C2D_AlignCenter, 290, lErr);
+     button(20, 144, 280, 38, COL_PINK, COL_WHITE, 0.55f, signup ? G_A " Sign up" : G_A " Log in");
+     txt(160, 190, 0.42f, COL_MUTE, C2D_AlignCenter, signup ? "Already have an account? Log in" : "Don't have an account? Sign up");
+-    C2D_DrawRectSolid(0, 214, 0.5f, 320, 1, COL_LINE);
+-    char t[160];
+-    snprintf(t, sizeof t, "Server: %s  (SELECT to change)", g_server);
+-    txt(160, 220, 0.36f, COL_DIM, C2D_AlignCenter, t);
++    if (!DEFAULT_SERVER[0]) {
++        C2D_DrawRectSolid(0, 214, 0.5f, 320, 1, COL_LINE);
++        char t[160];
++        snprintf(t, sizeof t, "Server: %s  (SELECT to change)", g_server);
++        txt(160, 220, 0.36f, COL_DIM, C2D_AlignCenter, t);
++    }
+ }
+ 
+ static void draw_server_bot(void) {
+@@ -2385,16 +2393,18 @@
+     gfx_init();
+     player_sys_init();
+     load_config();
++    if (DEFAULT_SERVER[0]) COPY(g_server, DEFAULT_SERVER); // always use the official server
+     g_avatar_lookup = avatar_lookup;
+ 
+     if (!g_server[0]) scr = SCR_SERVER;
+-    else if (!g_token[0]) scr = SCR_LOGIN;
++    else if (!g_token[0]) { scr = SCR_LOGIN; signup = !g_me[0]; } // first launch opens on Sign up
+     else {
+         busy("Signing in...");
+         HttpResp r;
+         bool ok = http_req(false, "/api/me", NULL, 0, &r);
+         if (ok) { scr = SCR_FEED; load_feed(); }
+         else if (r.status == 401) { g_token[0] = 0; save_config(); scr = SCR_LOGIN; }
++        else if (DEFAULT_SERVER[0]) { scr = SCR_LOGIN; toast("Can't reach 3DSTok right now - check your Wi-Fi"); }
+         else { scr = SCR_SERVER; toast("%s", http_error(&r)); }
+         http_free(&r);
+     }
