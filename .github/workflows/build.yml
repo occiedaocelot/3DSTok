@@ -20,6 +20,12 @@ jobs:
       - name: Find the project (zip or plain folder)
         shell: bash
         run: |
+          COUNT=$(find . -maxdepth 3 -iname '3DSTok*.zip' -not -path './.git/*' | wc -l)
+          if [ "$COUNT" -gt 1 ]; then
+            echo "::error::Found $COUNT zips - delete the old ones so only the newest 3DSTok zip is left:"
+            find . -maxdepth 3 -iname '3DSTok*.zip' -not -path './.git/*'
+            exit 1
+          fi
           ZIP=$(find . -maxdepth 3 -iname '3DSTok*.zip' -not -path './.git/*' | head -n 1)
           if [ -n "$ZIP" ]; then
             echo "Using $ZIP"
@@ -62,7 +68,36 @@ jobs:
           cp "$SRC"/3DSTok.3dsx out/
           cp -r "$SRC"/server out/server
 
-      - name: Upload 3DSTok.3dsx
+      # ---- CIA (installs to the HOME Menu). Tools are built from source here.
+      - name: Build CIA tools (makerom + bannertool)
+        id: ciatools
+        continue-on-error: true
+        shell: bash
+        run: |
+          (apt-get update && apt-get install -y --no-install-recommends g++ make git ca-certificates) >/dev/null
+          git clone --depth 1 https://github.com/3DSGuy/Project_CTR /tmp/ctr
+          make -C /tmp/ctr/makerom deps
+          make -C /tmp/ctr/makerom
+          cp /tmp/ctr/makerom/bin/makerom /usr/local/bin/
+          git clone --depth 1 https://github.com/diasurgical/bannertool /tmp/bt
+          cd /tmp/bt
+          gcc -O2 -c source/pc/stb_image.c -o stb_image.o
+          gcc -O2 -c source/pc/stb_vorbis.c -o stb_vorbis.o
+          g++ -O2 -std=gnu++11 -Wno-unused-function -Isource source/main.cpp source/cmd.cpp source/3ds/*.cpp source/pc/wav.cpp stb_image.o stb_vorbis.o -o /usr/local/bin/bannertool
+
+      - name: Make 3DSTok.cia
+        if: steps.ciatools.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd "$SRC"
+          bannertool makebanner -i app/banner.png -a app/banner.wav -o banner.bnr
+          bannertool makesmdh -s "3DSTok" -l "Short videos on your 3DS" -p "Carter" -i app/icon.png -o icon.icn
+          makerom -f cia -o 3DSTok.cia -target t -exefslogo -elf 3DSTok.elf -rsf app/3dstok.rsf -banner banner.bnr -icon icon.icn
+          cp 3DSTok.cia "$GITHUB_WORKSPACE/out/"
+          ls -la "$GITHUB_WORKSPACE/out/"
+
+      - name: Upload 3DSTok.3dsx and .cia
         uses: actions/upload-artifact@v4
         with:
           name: 3DSTok
@@ -74,5 +109,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: out/3DSTok.3dsx
+          files: |
+            out/3DSTok.3dsx
+            out/3DSTok.cia
           generate_release_notes: true
