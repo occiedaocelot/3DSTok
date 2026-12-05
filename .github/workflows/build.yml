@@ -71,7 +71,6 @@ jobs:
       # ---- CIA (installs to the HOME Menu). Tools are built from source here.
       - name: Build CIA tools (makerom + bannertool)
         id: ciatools
-        continue-on-error: true
         shell: bash
         run: |
           (apt-get update && apt-get install -y --no-install-recommends g++ make git ca-certificates) >/dev/null
@@ -81,13 +80,12 @@ jobs:
           cp /tmp/ctr/makerom/bin/makerom /usr/local/bin/
           git clone --depth 1 https://github.com/diasurgical/bannertool /tmp/bt
           cd /tmp/bt
-          gcc -O2 -c source/pc/stb_image.c -o stb_image.o
-          gcc -O2 -c source/pc/stb_vorbis.c -o stb_vorbis.o
-          g++ -O2 -std=gnu++11 -Wno-unused-function -Isource source/main.cpp source/cmd.cpp source/3ds/*.cpp source/pc/wav.cpp stb_image.o stb_vorbis.o -o /usr/local/bin/bannertool
+          set -e
+          gcc -O2 -w -c source/pc/stb_image.c -o stb_image.o
+          gcc -O2 -w -c source/pc/stb_vorbis.c -o stb_vorbis.o
+          g++ -O2 -std=gnu++11 -w -DVERSION_MAJOR=1 -DVERSION_MINOR=2 -DVERSION_MICRO=0 -Isource source/main.cpp source/cmd.cpp source/3ds/*.cpp source/pc/wav.cpp stb_image.o stb_vorbis.o -o /usr/local/bin/bannertool
 
       - name: Make 3DSTok.cia
-        if: steps.ciatools.outcome == 'success'
-        continue-on-error: true
         shell: bash
         run: |
           cd "$SRC"
@@ -98,6 +96,7 @@ jobs:
           ls -la "$GITHUB_WORKSPACE/out/"
 
       - name: Upload 3DSTok.3dsx and .cia
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: 3DSTok
